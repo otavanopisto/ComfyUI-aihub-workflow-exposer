@@ -2,6 +2,7 @@ import asyncio
 import threading
 import json
 import uuid
+from concurrent.futures import wait
 from os import path, listdir, environ, makedirs
 from copy import deepcopy
 import tempfile
@@ -118,13 +119,9 @@ class AIHubServer:
     """
     CURRENTLY_RUNNING = None
     WORKFLOW_REQUEST_QUEUE = []
-    QUEUE_LOCK = threading.Lock()
+    QUEUE_LOCK = asyncio.Lock()
 
     LAST_PING_QUEUE_VALUE = None
-
-    awaiting_tasks_amount = 0
-    awaiting_tasks_done_flag = None
-    awaiting_tasks_lock = threading.Lock()
 
     loop = None
 
@@ -167,22 +164,23 @@ class AIHubServer:
     def send_sync_override(self, originalFn, event, data, sid=None):
         originalFn(event, data, sid)
 
-        if (event == "progress_state" and self.CURRENTLY_RUNNING is not None):
-            prompt_id_to_check = self.CURRENTLY_RUNNING["id"]
+        run = self.CURRENTLY_RUNNING
+        if (event == "progress_state" and run is not None):
+            prompt_id_to_check = run["id"]
             if data is not None and data.get("prompt_id", None) == prompt_id_to_check:
                 # this is a dictionary where the key is the node id and the value is the node data
                 # we need to get the data of a node that has a property named state that equals to "running"
                 all_nodes = data.get("nodes", {})
                 for node_id, node_data in all_nodes.items():
                     if node_data.get("state", "") == "running":
-                        workflow = self.CURRENTLY_RUNNING['workflow']
+                        workflow = run['workflow']
                         node_info = workflow.get(node_id, {})
                         node_name = node_info.get("_meta", {}).get("title", node_info.get("class_type", "Unknown"))
-                        future = asyncio.run_coroutine_threadsafe(
-                                self.CURRENTLY_RUNNING["ws"].send_json({
+                        asyncio.run_coroutine_threadsafe(
+                                run["ws"].send_json({
                                     'type': 'WORKFLOW_STATUS',
                                     'id': prompt_id_to_check,
-                                    'workflow_id': self.CURRENTLY_RUNNING['workflow_id'],
+                                    'workflow_id': run['workflow_id'],
                                     'node_id': node_id,
                                     'node_name': node_name,
                                     'progress': node_data.get("value", 0),
@@ -192,67 +190,44 @@ class AIHubServer:
                         break
     
     def queue_updated_override(self, originalFn):
-        # this should still have the self of the PromptServer instance because it is a bound method
         originalFn()
 
-        queue_info = PromptServer.instance.get_queue_info()
-        task_completed = False
-        if (queue_info is not None and "exec_info" in queue_info and "queue_remaining" in queue_info["exec_info"]):
-            queue_remaining = queue_info["exec_info"]["queue_remaining"]
-            task_completed = queue_remaining == 0
+        run = self.CURRENTLY_RUNNING
+        if run is None or PromptServer.instance.get_queue_info()["exec_info"]["queue_remaining"]:
+            return
 
-        # {'exec_info': {'queue_remaining': 0}}
-        prompt_id_to_check = self.CURRENTLY_RUNNING["id"] if self.CURRENTLY_RUNNING is not None else None
-        if (prompt_id_to_check is not None and task_completed):
-            prompt_info = PromptServer.instance.prompt_queue.get_history(prompt_id=prompt_id_to_check)
+        history = PromptServer.instance.prompt_queue.get_history(prompt_id=run["id"])
+        if run["id"] in history:
+            # ComfyUI calls this hook with its queue mutex held, sometimes from its worker loop.
+            self.loop.call_soon_threadsafe(self.start_workflow_completion, run, history[run["id"]]["status"])
 
-            if prompt_info and prompt_id_to_check in prompt_info:
-                prompt_specific_data = prompt_info[prompt_id_to_check]
-                status = prompt_specific_data["status"]
+    def start_workflow_completion(self, run, status):
+        if self.CURRENTLY_RUNNING is run and not run.get("finishing"):
+            run["finishing"] = True
+            asyncio.create_task(self.finish_workflow(run, status))
 
-                if self.awaiting_tasks_amount > 0:
-                    self.awaiting_tasks_done_flag.wait(timeout=30)
+    async def finish_workflow(self, run, status):
+        if run["output_futures"]:
+            await asyncio.to_thread(wait, run["output_futures"], timeout=30)
+        if self.CURRENTLY_RUNNING is not run:
+            return
 
-                if ("status_str" in status and status["status_str"] == "error"):
-                    error_message = "Unknown error"
-                    if "messages" in status:
-                        error_message = ", ".join([data.get('exception_message', "").replace("\n", "") 
-                            for v, data in status['messages'] 
-                            if v == 'execution_error'])
-                    try:
-                        asyncio.run(self.CURRENTLY_RUNNING["ws"].send_json({
-                            'type': 'WORKFLOW_FINISHED',
-                            'id': prompt_id_to_check,
-                            'workflow_id': self.CURRENTLY_RUNNING['workflow_id'],
-                            'error': True,
-                            'error_message': error_message,
-                        }))
-                    except Exception as e:
-                        print(f"Error sending workflow finished message, maybe user closed connection? {e}")
-                    self.CURRENTLY_RUNNING = None
-                    
-                else:
-                    try:
-                        asyncio.run(self.CURRENTLY_RUNNING["ws"].send_json({
-                            'type': 'WORKFLOW_FINISHED',
-                            'id': prompt_id_to_check,
-                            'workflow_id': self.CURRENTLY_RUNNING['workflow_id'],
-                            'error': False,
-                        }))
-                    except Exception as e:
-                        print(f"Error sending workflow finished message, maybe user closed connection? {e}")
-                    self.CURRENTLY_RUNNING = None
-        
-        if (task_completed):
-            if (self.CURRENTLY_RUNNING is not None):
-                print("Warning: queue remaining is 0 but currently running is not None")
-                return
-                
+        message = {
+            'type': 'WORKFLOW_FINISHED',
+            'id': run['id'],
+            'workflow_id': run['workflow_id'],
+            'error': status.get('status_str') == 'error',
+        }
+        if message['error']:
+            errors = [data.get('exception_message', '').replace("\n", '') for event, data in status.get('messages', []) if event == 'execution_error']
+            message['error_message'] = ', '.join(errors) or 'Unknown error'
+        try:
+            await run["ws"].send_json(message)
+        except Exception as e:
+            print(f"Error sending workflow finished message, maybe user closed connection? {e}")
+        if self.CURRENTLY_RUNNING is run:
             self.CURRENTLY_RUNNING = None
-            
-            asyncio.run(self.process_next_workflow_in_queue())
-        else:
-            print("Queue not empty or no current workflow running, not processing next workflow")
+            await self.process_next_workflow_in_queue()
     
     def retrieve_checkpoints_raw(self):
         """
@@ -830,7 +805,7 @@ class AIHubServer:
                                     self.cancel_current_run()
                                     cancelled_current = True
                                 else:
-                                    with self.QUEUE_LOCK:
+                                    async with self.QUEUE_LOCK:
                                         for i in range(0, len(self.WORKFLOW_REQUEST_QUEUE)):
                                             if self.WORKFLOW_REQUEST_QUEUE[i]["id"] == what_to_cancel and self.WORKFLOW_REQUEST_QUEUE[i]["ws"] == ws:
                                                 await self.WORKFLOW_REQUEST_QUEUE[i]["ws"].send_json({
@@ -867,7 +842,7 @@ class AIHubServer:
                             # Place the prompt in the queue for the ComfyUI node to pick up.
                             # We use a lock to ensure this is a thread-safe operation.
                             run_id = str(uuid.uuid4())
-                            with self.QUEUE_LOCK:
+                            async with self.QUEUE_LOCK:
                                 self.WORKFLOW_REQUEST_QUEUE.append({
                                     'id': run_id,
                                     'request': data,
@@ -875,6 +850,7 @@ class AIHubServer:
                                     'workflow': validated_workflow,
                                     'workflow_id': data['workflow_id'],
                                     'file_dir': socket_file_dir,
+                                    'output_futures': [],
                                 })
 
                             # Send a confirmation back to the external client
@@ -926,7 +902,7 @@ class AIHubServer:
         finally:
             print(f"WebSocket connection closed by client")
 
-            with self.QUEUE_LOCK:
+            async with self.QUEUE_LOCK:
                 # We first find the keys of the prompts to remove.
                 for i in range(0, len(self.WORKFLOW_REQUEST_QUEUE)):
                     if self.WORKFLOW_REQUEST_QUEUE[i]["ws"] == ws:
@@ -1011,7 +987,7 @@ class AIHubServer:
             #print("Process of messages thread started.")
 
     async def process_next_workflow_in_queue(self):
-        with self.QUEUE_LOCK:
+        async with self.QUEUE_LOCK:
             if len(self.WORKFLOW_REQUEST_QUEUE) > 0 and self.CURRENTLY_RUNNING is None:
                 self.CURRENTLY_RUNNING = self.WORKFLOW_REQUEST_QUEUE.pop()
 
@@ -1019,7 +995,7 @@ class AIHubServer:
                     await self.WORKFLOW_REQUEST_QUEUE[i]["ws"].send_json({
                         'type': 'WORKFLOW_AWAIT',
                         'id': self.WORKFLOW_REQUEST_QUEUE[i]["id"],
-                        'workflow_id': self.WORKFLOW_REQUEST_QUEUE[i].request["workflow_id"],
+                        'workflow_id': self.WORKFLOW_REQUEST_QUEUE[i]["workflow_id"],
                         'before_this': i
                     })
             
@@ -1030,11 +1006,6 @@ class AIHubServer:
         self.CURRENTLY_RUNNING = None
 
     async def process_current(self):
-        self.awaiting_tasks_lock.acquire()
-        self.awaiting_tasks_amount = 0
-        self.awaiting_tasks_lock.release()
-        self.awaiting_tasks_done_flag = threading.Event()
-
         if not self.CURRENTLY_RUNNING:
             return
         
@@ -1121,39 +1092,13 @@ class AIHubServer:
         return await self.send_json(self.CURRENTLY_RUNNING["workflow_id"], self.CURRENTLY_RUNNING["id"], self.CURRENTLY_RUNNING["ws"], data)
     
     def send_binary_data_to_current_client_sync(self, binary_data, data_type, action):
-        future = asyncio.run_coroutine_threadsafe(
-            self.send_binary_data_to_current_client(binary_data, data_type, action),
-            self.loop
-        )
-        self.awaiting_tasks_lock.acquire()
-        self.awaiting_tasks_amount += 1
-        self.awaiting_tasks_lock.release()
-
-        def on_done(t):
-            self.awaiting_tasks_lock.acquire()
-            self.awaiting_tasks_amount -= 1
-            self.awaiting_tasks_lock.release()
-
-            if self.awaiting_tasks_amount == 0:
-                self.awaiting_tasks_done_flag.set()
-
-        future.add_done_callback(on_done)
+        run = self.CURRENTLY_RUNNING
+        if run is not None:
+            send = self.send_binary_data(run["workflow_id"], run["id"], run["ws"], binary_data, data_type, action)
+            run["output_futures"].append(asyncio.run_coroutine_threadsafe(send, self.loop))
 
     def send_json_to_current_client_sync(self, data):
-        future = asyncio.run_coroutine_threadsafe(
-            self.send_json_to_current_client(data),
-            self.loop
-        )
-        self.awaiting_tasks_lock.acquire()
-        self.awaiting_tasks_amount += 1
-        self.awaiting_tasks_lock.release()
-
-        def on_done(t):
-            self.awaiting_tasks_lock.acquire()
-            self.awaiting_tasks_amount -= 1
-            self.awaiting_tasks_lock.release()
-
-            if self.awaiting_tasks_amount == 0:
-                self.awaiting_tasks_done_flag.set()
-
-        future.add_done_callback(on_done)
+        run = self.CURRENTLY_RUNNING
+        if run is not None:
+            send = self.send_json(run["workflow_id"], run["id"], run["ws"], data)
+            run["output_futures"].append(asyncio.run_coroutine_threadsafe(send, self.loop))
